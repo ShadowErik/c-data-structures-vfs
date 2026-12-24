@@ -1,0 +1,283 @@
+name: compile
+
+on: [push, pull_request, workflow_dispatch]
+
+permissions:
+  contents: read
+
+env:
+  CFLAGS: -std=c11 -Wall -Wextra -Wpedantic -Werror -Wshadow -Wconversion -Wstrict-prototypes -Wmissing-prototypes
+  SANITIZE: -g -fsanitize=address,undefined -fno-sanitize-recover=all
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build programs
+        run: |
+          mkdir -p build
+          gcc $CFLAGS 01-dynamic-array/main.c 01-dynamic-array/push.c -o build/array
+          gcc $CFLAGS 02-linked-list/main.c 02-linked-list/linked_list.c -o build/list
+          gcc $CFLAGS 03-vfs/main.c 03-vfs/vfs.c 03-vfs/commands.c -o build/vfs
+          test "$(./build/array)" = "10 20 30 (size 3)"
+          printf '%s\n' 'NULL' '5 -> 7 -> 10 -> 20 -> NULL' '5 -> 7 -> 20 -> NULL' 'popped 5' 'popped 20' 'remove_at(3) failed' '7 -> NULL' > build/list_expected.txt
+          ./build/list | diff -u build/list_expected.txt -
+          if nm -u build/array | grep -Ew 'realloc|memcpy'; then
+            exit 1
+          fi
+
+      - name: Test dynamic array
+        run: |
+          cat > build/test_array.c <<'EOF'
+          #include <assert.h>
+          #include <stdlib.h>
+          #include "push.h"
+
+          void *__real_malloc(size_t size);
+          void *__wrap_malloc(size_t size);
+
+          static int fail;
+
+          void *__wrap_malloc(size_t size)
+          {
+              return fail ? NULL : __real_malloc(size);
+          }
+
+          int main(void)
+          {
+              int *arr;
+              size_t size;
+
+              arr = push(NULL, 0, 0);
+              assert(arr != NULL && arr[0] == 0);
+              arr = push(arr, 1, -5);
+              assert(arr != NULL && arr[0] == 0 && arr[1] == -5);
+              free(arr);
+
+              arr = NULL;
+              for (size = 0; size < 1000; size++) {
+                  arr = push(arr, size, (int)size - 500);
+                  assert(arr != NULL);
+              }
+              for (size_t i = 0; i < size; i++) {
+                  assert(arr[i] == (int)i - 500);
+              }
+
+              fail = 1;
+              assert(push(arr, size, 1) == NULL);
+              assert(pop(arr, size) == NULL);
+              assert(arr[0] == -500 && arr[999] == 499);
+              assert(push(NULL, 0, 1) == NULL);
+              fail = 0;
+
+              assert(push(NULL, 3, 1) == NULL);
+
+              while (size > 1) {
+                  arr = pop(arr, size);
+                  size--;
+                  assert(arr != NULL && arr[size - 1] == (int)size - 501);
+              }
+              assert(pop(arr, size) == NULL);
+              assert(pop(NULL, 0) == NULL);
+              return 0;
+          }
+          EOF
+          gcc $CFLAGS $SANITIZE -I01-dynamic-array build/test_array.c 01-dynamic-array/push.c -Wl,--wrap=malloc -o build/test_array
+          ./build/test_array
+
+      - name: Test linked list
+        run: |
+          cat > build/test_list.c <<'EOF'
+          #include <assert.h>
+          #include <stdlib.h>
+          #include "linked_list.h"
+
+          void *__real_malloc(size_t size);
+          void *__wrap_malloc(size_t size);
+
+          static int fail;
+
+          void *__wrap_malloc(size_t size)
+          {
+              return fail ? NULL : __real_malloc(size);
+          }
+
+          static void expect(const List *list, const int *values, size_t count)
+          {
+              const Node *node = list->head;
+              const Node *last = NULL;
+
+              assert(list->size == count);
+              for (size_t i = 0; i < count; i++) {
+                  assert(node != NULL && node->value == values[i]);
+                  last = node;
+                  node = node->next;
+              }
+              assert(node == NULL && list->tail == last);
+          }
+
+          #define EXPECT(list, ...) \
+              expect(list, (const int[]){__VA_ARGS__}, \
+                     sizeof((const int[]){__VA_ARGS__}) / sizeof(int))
+
+          int main(void)
+          {
+              List list;
+              int out = 99;
+
+              list_init(&list);
+              assert(!list_pop_front(&list, &out));
+              assert(!list_pop_back(&list, &out));
+              assert(!list_remove_at(&list, 0, &out));
+              assert(!list_remove_value(&list, 1));
+              assert(list_find(&list, 1) == -1);
+              assert(out == 99);
+              list_reverse(&list);
+              expect(&list, NULL, 0);
+
+              assert(list_push_back(&list, 1));
+              assert(list_pop_back(&list, &out) && out == 1);
+              expect(&list, NULL, 0);
+              assert(list_push_front(&list, 2));
+              assert(list_pop_front(&list, &out) && out == 2);
+              assert(list_push_back(&list, 3));
+              EXPECT(&list, 3);
+              list_clear(&list);
+
+              assert(!list_insert_at(&list, 1, 0));
+              assert(list_insert_at(&list, 0, 10));
+              assert(list_insert_at(&list, 0, 5));
+              assert(list_insert_at(&list, 1, 7));
+              assert(list_insert_at(&list, 3, 20));
+              assert(!list_insert_at(&list, 5, 0));
+              EXPECT(&list, 5, 7, 10, 20);
+              assert(list_find(&list, 10) == 2);
+
+              out = 99;
+              fail = 1;
+              assert(!list_push_front(&list, 1));
+              assert(!list_push_back(&list, 1));
+              assert(!list_insert_at(&list, 2, 1));
+              fail = 0;
+              assert(!list_remove_at(&list, 4, &out) && out == 99);
+              EXPECT(&list, 5, 7, 10, 20);
+
+              assert(list_remove_at(&list, 0, &out) && out == 5);
+              assert(list_remove_at(&list, 1, &out) && out == 10);
+              assert(list_remove_at(&list, 1, &out) && out == 20);
+              assert(list_push_back(&list, 8));
+              assert(list_push_back(&list, 7));
+              EXPECT(&list, 7, 8, 7);
+
+              assert(list_remove_value(&list, 7));
+              EXPECT(&list, 8, 7);
+              assert(!list_remove_value(&list, 100));
+              list_reverse(&list);
+              EXPECT(&list, 7, 8);
+              assert(list_push_back(&list, 9));
+              EXPECT(&list, 7, 8, 9);
+
+              list_clear(&list);
+              list_clear(&list);
+              expect(&list, NULL, 0);
+              return 0;
+          }
+          EOF
+          gcc $CFLAGS $SANITIZE -I02-linked-list build/test_list.c 02-linked-list/linked_list.c -Wl,--wrap=malloc -o build/test_list
+          ./build/test_list
+
+      - name: Test virtual filesystem
+        run: |
+          gcc $CFLAGS $SANITIZE 03-vfs/main.c 03-vfs/vfs.c 03-vfs/commands.c -o build/vfs_checked
+
+          cat > build/input.txt <<'EOF'
+          pwd
+          mkdir projects
+          mkdir documents
+          mkdir projects
+          ls
+          cd projects
+          mkdir game
+          cd game
+          pwd
+          cd ..
+          cd /
+          cd ..
+          pwd
+          cd projects/game
+          cd /
+          cd projects/missing
+          pwd
+          tree
+          rename documents university
+          rename university projects
+          rename missing other
+          rename university university
+          mkdir .
+          mkdir ..
+          mkdir a/b
+          mkdir two words
+          mkdir
+          cd nowhere
+          rmdir nowhere
+          rmdir ..
+          nonsense
+          rmdir projects
+          ls
+          history now
+          exit now
+          exit
+          mkdir after_exit
+          EOF
+
+          cat > build/expected.txt <<'EOF'
+          /> /
+          /> /> /> Error: folder already exists
+          /> projects
+          documents
+          /> /projects> /projects> /projects/game> /projects/game
+          /projects/game> /projects> /> /> /
+          /> /projects/game> /> Error: folder not found
+          /> /
+          /> /
+            projects/
+              game/
+            documents/
+          /> /> Error: folder already exists
+          /> Error: folder not found
+          /> /> Error: invalid folder name
+          /> Error: invalid folder name
+          /> Error: invalid folder name
+          /> Error: usage: mkdir name
+          /> Error: usage: mkdir name
+          /> Error: folder not found
+          /> Error: folder not found
+          /> Error: invalid folder name
+          /> Error: unknown command
+          /> /> university
+          /> Error: usage: history
+          /> Error: usage: exit
+          /> 
+          EOF
+          truncate -s -1 build/expected.txt
+
+          ./build/vfs_checked < build/input.txt > build/actual.txt
+          diff -u build/expected.txt build/actual.txt
+
+          printf 'mkdir a\n\n   \nhistory\n' | ./build/vfs_checked | grep -F '2  history'
+
+          long=$(head -c 100000 /dev/zero | tr '\0' x)
+          printf 'mkdir %s\ncd %s\ncd ..\nrmdir %s\nexit\n' "$long" "$long" "$long" | ./build/vfs_checked > /dev/null
+
+          printf 'mkdir a\0b\nls\n' | ./build/vfs_checked | grep -F 'Error: invalid input'
+
+          for i in $(seq 2000); do printf 'mkdir d\ncd d\n'; done | ./build/vfs_checked > /dev/null
+
+      - name: Check that the VFS uses no file-system functions
+        run: |
+          if nm -u build/vfs | grep -Ew '(fopen|freopen|open|openat|creat|mkdir|rmdir|rename|chdir|getcwd|opendir|readdir|remove|unlink|system)(64)?'; then
+            exit 1
+          fi
