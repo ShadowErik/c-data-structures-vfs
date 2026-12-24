@@ -1,6 +1,9 @@
 Requires GCC. Run from the repository root.
 
 ```sh
+sudo apt update && sudo apt install git gcc libc6-dev
+git clone <(https://github.com/ShadowErik/c-data-structures-vfs)> project
+cd project
 gcc 01-dynamic-array/*.c -o array && ./array
 gcc 02-linked-list/*.c -o list && ./list
 gcc 03-vfs/*.c -o vfs && ./vfs
